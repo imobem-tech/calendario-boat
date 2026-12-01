@@ -1,5 +1,5 @@
 // ============================================================
-// wpp/server.js — V.2612011738
+// wpp/server.js — V.2612011804
 // Allmax Gestão de Cotas — Marujo⚓
 // Inicialização, conexão WhatsApp e rotas HTTP
 // + Localização em tempo real: tracking + ranking
@@ -19,6 +19,10 @@
 //                     (/grupos devolve 604 grupos). Logger do Baileys sobe para
 //                     'warn' e messages.upsert passa a logar ANTES do filtro de
 //                     'notify'. Mudança só de observabilidade — REVERTER depois.
+// FIX (01/12 18:04): Chamadas (voz/vídeo) eram tratadas como mensagem privada
+//                    e caíam no fluxo de cobrança, respondendo a quem só ligou.
+//                    Agora msg.message.call é ignorado e há listener 'call'
+//                    que apenas registra quem ligou.
 // ============================================================
 
 // Carrega .env apenas em desenvolvimento (Railway usa variáveis de ambiente diretas)
@@ -447,6 +451,17 @@ async function iniciarBot() {
     })
 
     // ============================================================
+    // LISTENER DE CHAMADAS — apenas registra, não age  [NOVO 01/12 18:04]
+    // O bot não atende nem rejeita: só deixa rastro de quem ligou para o
+    // número, já que chamadas não são tratadas em nenhum fluxo.
+    // ============================================================
+    sock.ev.on('call', (chamadas) => {
+      for (const c of (chamadas || [])) {
+        console.log(`📞 Chamada recebida — de=${c.from} status=${c.status} video=${!!c.isVideo} (ignorada)`)
+      }
+    })
+
+    // ============================================================
     // LISTENER DE MENSAGENS
     // ============================================================
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -475,6 +490,21 @@ async function iniciarBot() {
       for (const msg of messages) {
         try {
           if (msg.key.fromMe) continue
+
+          // ============================================================
+          // CHAMADAS (voz/vídeo) → IGNORAR  [FIX 01/12 18:04]
+          // Uma chamada chega aqui com msg.message.call preenchido. Como o
+          // JID não termina em "@g.us", caía no ramo de mensagem privada e
+          // era entregue a processarRespostaCobranca(), que buscava cliente,
+          // falhava e ainda respondia a quem só havia ligado.
+          // ============================================================
+          if (msg.message?.call || msg.message?.callLogMesssage || msg.message?.callLogMessage) {
+            console.log(`📞 Chamada ignorada — de ${msg.key.remoteJid}`)
+            continue
+          }
+
+          // Sem conteúdo (notificação de sistema): nada a processar
+          if (!msg.message) continue
 
           // ============================================================
           // MENSAGENS PRIVADAS → Respostas sobre cobranças

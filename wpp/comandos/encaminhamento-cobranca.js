@@ -1,6 +1,11 @@
 // ============================================================
-// wpp/comandos/encaminhamento-cobranca.js — V.2611161255
+// wpp/comandos/encaminhamento-cobranca.js — V.2612011818
 // Encaminhamento de respostas sobre cobranças
+// FIX CRÍTICO (01/12 18:18): BOT_URL apontava para a porta 3000, mas o servidor
+//              escuta na 8080 → todo envio ao cliente dava "fetch failed".
+//              0 sucessos em 7 dias de log. O catch mascarava e o código ainda
+//              imprimia "✅ Resposta enviada". Agora a porta é derivada de PORT,
+//              a falha é propagada e o grupo ADM é alertado.
 // FIX CRÍTICO (16/11 12:55): Corrige nome de coluna Data_Baixa → Data_Pagamento
 //              - Função buscarContasProximasVencimento usava coluna inexistente
 //              - Tabela Contas_Receber tem "Data_Pagamento", não "Data_Baixa"
@@ -65,9 +70,42 @@
 
 // Importar funções de gerenciamento de JIDs
 import { buscarClientePorJID, registrarJID } from '../../utils/gerenciar-jids-simples.js'
+import { alertarAdm } from './admin.js'
 
-// URL do bot (mesmo servidor, porta 3000)
-const BOT_URL = process.env.BOT_URL || 'http://localhost:3000'
+// URL do bot — MESMO processo, então precisa apontar para a porta real.
+// FIX 01/12 18:18: estava fixo em 3000 enquanto o servidor escuta em 8080
+// (server.js: const PORT = process.env.PORT || 8080). Resultado: todo
+// fetch para /enviar-jid falhava com ECONNREFUSED ("fetch failed").
+const BOT_URL = process.env.BOT_URL || `http://127.0.0.1:${process.env.PORT || 8080}`
+
+// ============================================================
+// ALERTA DE FALHA AO GRUPO ADM — com trava anti-repetição
+// Evita inundar o ADM quando WhatsApp ou banco ficam fora por minutos:
+// o mesmo tipo de falha só alerta de novo após JANELA_ALERTA_MS.
+// ============================================================
+const JANELA_ALERTA_MS = 5 * 60 * 1000
+const ultimoAlertaPorTipo = new Map()
+
+async function alertarFalhaCobranca(sock, tipo, mensagem) {
+  const agora = Date.now()
+  const anterior = ultimoAlertaPorTipo.get(tipo)
+
+  if (anterior && (agora - anterior) < JANELA_ALERTA_MS) {
+    const faltam = Math.ceil((JANELA_ALERTA_MS - (agora - anterior)) / 1000)
+    console.log(`   🔇 Alerta "${tipo}" suprimido (repetido; libera em ${faltam}s)`)
+    return
+  }
+
+  ultimoAlertaPorTipo.set(tipo, agora)
+
+  try {
+    await alertarAdm(sock, mensagem)
+    console.log(`   📣 Alerta "${tipo}" enviado ao grupo ADM`)
+  } catch (err) {
+    // Nunca deixar a falha do alerta derrubar o fluxo principal
+    console.error(`   ❌ FALHA AO ALERTAR ADM (${tipo}):`, err.message)
+  }
+}
 
 /**
  * Envia mensagem ao cliente VIA API e captura JID real
@@ -93,11 +131,12 @@ async function enviarMensagemComCapturaJID(jid, mensagem) {
 
     console.log(`   📡 Resposta enviada - JID: ${jid} → ${jidReal}${jid !== jidReal ? ' (DIFERENTE!)' : ''}`)
 
-    return jidReal  // ← RETORNA JID REAL! ✅
+    return { ok: true, jid: jidReal }
   } catch (err) {
+    // FIX 01/12 18:18: antes retornava o jid como se tivesse dado certo,
+    // e o chamador imprimia "✅ Resposta enviada" mesmo após falhar.
     console.error(`   ⚠️  Erro ao enviar via API:`, err.message)
-    // Fallback: retorna JID original se API falhar
-    return jid
+    return { ok: false, jid, erro: err.message }
   }
 }
 
@@ -457,6 +496,15 @@ function obterGrupoResponsavel(centroCusto) {
  * Processa resposta de cliente sobre cobrança
  */
 export async function processarRespostaCobranca(sock, pool, mensagem) {
+  // Contexto para o catch: variáveis declaradas dentro do try NÃO são visíveis
+  // nele, e o alerta ao ADM precisa dizer de quem se trata.
+  const ctxErro = {
+    remetente: mensagem?.key?.remoteJid ?? '-',
+    pushName: mensagem?.pushName ?? '-',
+    cliente: null,
+    cobranca: null
+  }
+
   try {
     // 🔍 CAPTURA: JID primário E alternativo + Nome do contato
     const remetente = mensagem.key.remoteJid           // @lid ou @s.whatsapp.net
@@ -573,11 +621,15 @@ export async function processarRespostaCobranca(sock, pool, mensagem) {
       console.log(`   ℹ️  Cliente NÃO encontrado (nem por JID Alt, nem por JID primário)`)
     }
 
+    ctxErro.cliente = cliente
+
     // ============================================================
     // PASSO 2: Buscar em avisos_historico (últimas 72h)
     // ============================================================
     let cobranca = await buscarUltimaCobranca(pool, remetente)
     let origem = 'cobranca'
+
+    ctxErro.cobranca = cobranca
 
     if (cobranca) {
       console.log(`   ✅ Cobrança encontrada em avisos_historico (Cliente ${cobranca.codigo_cliente})`)
@@ -637,8 +689,25 @@ export async function processarRespostaCobranca(sock, pool, mensagem) {
 
         // Responder ao cliente (genérico) VIA API
         const respostaGenerica = gerarMensagemGenericaCliente('ALLMAX', ehAudio)
-        await enviarMensagemComCapturaJID(remetente, respostaGenerica)
-        console.log('   ✅ Resposta genérica enviada')
+        const envioGenerico = await enviarMensagemComCapturaJID(remetente, respostaGenerica)
+
+        if (envioGenerico.ok) {
+          console.log('   ✅ Resposta genérica enviada')
+        } else {
+          console.error('   ❌ Resposta genérica NÃO enviada:', envioGenerico.erro)
+          await alertarFalhaCobranca(sock, 'resposta-cliente', `🚨 *ERRO CRÍTICO - CLIENTE NÃO RECEBEU RESPOSTA*
+
+⚠️ *AÇÃO MANUAL NECESSÁRIA*
+
+*Tipo:* Resposta automática sobre cobrança
+*Remetente:* ${remetente}
+*Cliente:* não identificado
+*Situação:* mensagem recebida, mas o retorno automático falhou
+
+*Erro:* ${envioGenerico.erro}
+
+⚠️ *RESPONDER O CLIENTE MANUALMENTE*`)
+        }
 
         // Registrar JID do REMETENTE (não o normalizado da API!)
         // remetente = JID REAL que veio na mensagem (@lid se for o caso)
@@ -674,8 +743,26 @@ export async function processarRespostaCobranca(sock, pool, mensagem) {
 
     // SEMPRE responde ao cliente (TODA mensagem) VIA API
     const respostaCliente = gerarMensagemRetorno(empresa, ehAudio)
-    await enviarMensagemComCapturaJID(remetente, respostaCliente)
-    console.log(`   ✅ Resposta enviada`)
+    const envioCliente = await enviarMensagemComCapturaJID(remetente, respostaCliente)
+
+    if (envioCliente.ok) {
+      console.log(`   ✅ Resposta enviada`)
+    } else {
+      console.error('   ❌ Resposta NÃO enviada ao cliente:', envioCliente.erro)
+      await alertarFalhaCobranca(sock, 'resposta-cliente', `🚨 *ERRO CRÍTICO - CLIENTE NÃO RECEBEU RESPOSTA*
+
+⚠️ *AÇÃO MANUAL NECESSÁRIA*
+
+*Tipo:* Resposta automática sobre cobrança
+*Empresa:* ${empresa}
+*Remetente:* ${remetente}
+*Cliente:* ${cliente?.codigo ?? 'não identificado'} — ${cliente?.nome ?? '-'}
+*Cobrança:* ${cobranca?.codigo_cliente ?? '-'} (origem: ${origem})
+
+*Erro:* ${envioCliente.erro}
+
+⚠️ *RESPONDER O CLIENTE MANUALMENTE*`)
+    }
 
     // Registrar JID do REMETENTE (não o normalizado da API!)
     // remetente = JID REAL que veio na mensagem (@lid se for o caso)
@@ -704,6 +791,26 @@ export async function processarRespostaCobranca(sock, pool, mensagem) {
 
   } catch (err) {
     console.error('   ❌ Erro ao processar resposta cobrança:', err.message)
+
+    // FIX 01/12 18:18: antes esta falha morria aqui, sem avisar ninguém.
+    // Cobre os 6 passos do fluxo (responder cliente, registrar JID, cabeçalho,
+    // forward e rodapé ao grupo). Se qualquer um quebrar, a resposta do cliente
+    // — que pode ser um comprovante de pagamento — não chega à equipe.
+    await alertarFalhaCobranca(sock, 'processar-resposta', `🚨 *ERRO CRÍTICO - RESPOSTA DE COBRANÇA NÃO ENCAMINHADA*
+
+⚠️ *AÇÃO MANUAL NECESSÁRIA*
+
+*Tipo:* Encaminhamento de resposta sobre cobrança
+*Remetente:* ${ctxErro.remetente}
+*Contato:* ${ctxErro.pushName}
+*Cliente:* ${ctxErro.cliente?.codigo ?? 'não identificado'} — ${ctxErro.cliente?.nome ?? '-'}
+*Cobrança:* ${ctxErro.cobranca?.codigo_cliente ?? 'não identificada'}
+
+*Erro:* ${err.message}
+
+⚠️ *ABRIR A CONVERSA DO CLIENTE E TRATAR MANUALMENTE*
+_A mensagem pode conter comprovante de pagamento._`)
+
     return false
   }
 }
