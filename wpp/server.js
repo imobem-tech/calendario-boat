@@ -1,5 +1,5 @@
 // ============================================================
-// wpp/server.js — V.2612010747
+// wpp/server.js — V.2612011738
 // Allmax Gestão de Cotas — Marujo⚓
 // Inicialização, conexão WhatsApp e rotas HTTP
 // + Localização em tempo real: tracking + ranking
@@ -14,6 +14,11 @@
 //                    depois DESCARTADA por teste; causa real na linha abaixo)
 // FIX (01/12 07:35): /reset-sessao apagava caminho inexistente; agora usa AUTH_DIR
 // FIX (01/12 07:55): CAUSA RAIZ do 405 — versão WA Web expirada (ver backup)
+// DIAG (01/12 17:38): Bot "conectado porém surdo" — parou de receber mensagens
+//                     às ~16:00 sem gerar log; restart não resolveu. Socket vivo
+//                     (/grupos devolve 604 grupos). Logger do Baileys sobe para
+//                     'warn' e messages.upsert passa a logar ANTES do filtro de
+//                     'notify'. Mudança só de observabilidade — REVERTER depois.
 // ============================================================
 
 // Carrega .env apenas em desenvolvimento (Railway usa variáveis de ambiente diretas)
@@ -374,7 +379,10 @@ async function iniciarBot() {
       version,
       auth: state,
       browser: Browsers.macOS('Desktop'),
-      logger: P({ level: 'silent' }),
+      // DIAG 01/12 17:38: 'silent' engolia falhas internas do Baileys
+      // (decifragem, sessão, Bad MAC). Em 'warn' elas aparecem no log.
+      // REVERTER para 'silent' quando o diagnóstico terminar.
+      logger: P({ level: 'warn' }),
       syncFullHistory: false,
       markOnlineOnConnect: false
     })
@@ -442,7 +450,27 @@ async function iniciarBot() {
     // LISTENER DE MENSAGENS
     // ============================================================
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return
+      // ============================================================
+      // DIAG (01/12 17:38) — REMOVER APÓS O DIAGNÓSTICO
+      // Loga ANTES do filtro para revelar se as mensagens chegam e estão
+      // sendo descartadas por não virem como 'notify'.
+      // ============================================================
+      console.log(`📨 UPSERT type=${type} qtd=${messages?.length ?? 0}`)
+      for (const m of (messages || [])) {
+        const previa =
+          m.message?.conversation ||
+          m.message?.extendedTextMessage?.text ||
+          `<${Object.keys(m.message || {}).join(',') || 'vazio'}>`
+        console.log(
+          `   ↳ de=${m.key?.remoteJid} participante=${m.key?.participant ?? '-'} ` +
+          `fromMe=${m.key?.fromMe} texto="${String(previa).slice(0, 40)}"`
+        )
+      }
+
+      if (type !== 'notify') {
+        console.log(`⚠️ DESCARTADO: type="${type}" não é 'notify'`)
+        return
+      }
 
       for (const msg of messages) {
         try {
