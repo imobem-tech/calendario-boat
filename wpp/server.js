@@ -1,5 +1,5 @@
 // ============================================================
-// wpp/server.js — V.2610302307
+// wpp/server.js — V.2612010647
 // Allmax Gestão de Cotas — Marujo⚓
 // Inicialização, conexão WhatsApp e rotas HTTP
 // + Localização em tempo real: tracking + ranking
@@ -10,6 +10,7 @@
 // FIX (24/10 16:20): Passa mensagem completa para orcamentos.js (bug upload anexos)
 // NEW (30/10 12:15): Integração web-app/routes/orcamentos.js (sistema web estilo chat)
 // NEW (30/10 23:07): Encaminhamento automático de respostas sobre cobranças
+// FIX (01/12 06:47): Backoff progressivo na reconexão (status 405 = bloqueio de IP)
 // ============================================================
 
 // Carrega .env apenas em desenvolvimento (Railway usa variáveis de ambiente diretas)
@@ -208,6 +209,36 @@ async function limparSessao() {
 }
 
 // ============================================================
+// RECONEXÃO COM BACKOFF PROGRESSIVO
+// ============================================================
+const ESPERAS_RECONEXAO = [8_000, 15_000, 30_000, 60_000, 180_000, 300_000, 600_000, 900_000]
+
+// statusCode 405 = WhatsApp recusou o handshake, normalmente bloqueio de IP por
+// rate limit. Tentar de novo em segundos renova o bloqueio em vez de esperá-lo
+// expirar, então essas falhas entram direto na faixa de minutos.
+const INDICE_INICIAL_405 = 4
+
+let falhasConsecutivas = 0
+let reconexaoAgendada = false
+
+function agendarReconexao(statusCode) {
+  if (reconexaoAgendada) return
+  reconexaoAgendada = true
+
+  const base = statusCode === 405 ? INDICE_INICIAL_405 : 0
+  const indice = Math.min(base + falhasConsecutivas, ESPERAS_RECONEXAO.length - 1)
+  const espera = ESPERAS_RECONEXAO[indice]
+  falhasConsecutivas++
+
+  console.log(`⏳ Reconectando em ${Math.round(espera / 1000)}s (falha ${falhasConsecutivas}, status ${statusCode ?? 'n/d'})`)
+
+  setTimeout(() => {
+    reconexaoAgendada = false
+    iniciarBot()
+  }, espera)
+}
+
+// ============================================================
 // SISTEMA 70m: Handler de confirmação S/N
 // DESABILITADO (14/09/2026) - Até segunda ordem
 // ============================================================
@@ -338,6 +369,7 @@ async function iniciarBot() {
         ultimoEvento = 'CONECTADO'
         ultimaConexaoEm = new Date().toISOString()
         motivoDesconexao = null
+        falhasConsecutivas = 0
 
         // Configurar WhatsApp para notificações bancárias
         const { setSockWhatsApp: configurarWebhookAsaas } = await import('./routes/banco/asaas-webhook.js')
@@ -354,11 +386,18 @@ async function iniciarBot() {
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           await limparSessao()
           qrAtual = null
-          setTimeout(iniciarBot, 3000)
+          falhasConsecutivas = 0
+          if (!reconexaoAgendada) {
+            reconexaoAgendada = true
+            setTimeout(() => {
+              reconexaoAgendada = false
+              iniciarBot()
+            }, 3000)
+          }
           return
         }
 
-        setTimeout(iniciarBot, 8000)
+        agendarReconexao(statusCode)
       }
     })
 
