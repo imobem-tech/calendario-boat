@@ -1,5 +1,5 @@
 // ============================================================
-// wpp/server.js — V.2612010647
+// wpp/server.js — V.2612010747
 // Allmax Gestão de Cotas — Marujo⚓
 // Inicialização, conexão WhatsApp e rotas HTTP
 // + Localização em tempo real: tracking + ranking
@@ -10,7 +10,10 @@
 // FIX (24/10 16:20): Passa mensagem completa para orcamentos.js (bug upload anexos)
 // NEW (30/10 12:15): Integração web-app/routes/orcamentos.js (sistema web estilo chat)
 // NEW (30/10 23:07): Encaminhamento automático de respostas sobre cobranças
-// FIX (01/12 06:47): Backoff progressivo na reconexão (status 405 = bloqueio de IP)
+// FIX (01/12 06:47): Backoff progressivo na reconexão (405 — hipótese de bloqueio de IP
+//                    depois DESCARTADA por teste; causa real na linha abaixo)
+// FIX (01/12 07:35): /reset-sessao apagava caminho inexistente; agora usa AUTH_DIR
+// FIX (01/12 07:55): CAUSA RAIZ do 405 — versão WA Web expirada (ver backup)
 // ============================================================
 
 // Carrega .env apenas em desenvolvimento (Railway usa variáveis de ambiente diretas)
@@ -203,9 +206,43 @@ let ultimaMensagemEnviadaEm = null
 let processandoFila = false
 const iniciadoEm = new Date()
 
+// Caminho da sessão no volume do Railway. Fixo de propósito: o bot roda
+// só em produção. Antes estava repetido em 3 pontos, e o /reset-sessao
+// apagava './auth_info_baileys', que não existe lá — o reset não limpava nada.
+const AUTH_DIR = '/data/auth_info'
+
+// O WhatsApp recusa o handshake (405) quando a versão anunciada expira.
+// fetchLatestBaileysVersion() NÃO pergunta ao WhatsApp: lê uma constante do
+// repositório do Baileys e ainda assim retorna isLatest: true. Quando essa
+// constante fica atrás da revisão viva, todo handshake vira 405.
+// Ver WhiskeySockets/Baileys#2943 e openclaw/openclaw#209690 (01/12/2026).
+// Por isso a fonte primária é a lista do wppconnect, que acompanha a viva.
+const URL_VERSOES_WA = 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json'
+
+async function obterVersaoWhatsApp() {
+  if (process.env.WA_VERSION) {
+    const fixa = process.env.WA_VERSION.split('.').map(Number)
+    console.log(`📱 Versão WhatsApp Web (fixada): ${fixa.join('.')}`)
+    return fixa
+  }
+
+  try {
+    const resp = await fetch(URL_VERSOES_WA, { signal: AbortSignal.timeout(15000) })
+    const { currentVersion } = await resp.json()
+    const versao = currentVersion.replace(/-.*$/, '').split('.').map(Number)
+    if (versao.length !== 3 || versao.some(Number.isNaN)) throw new Error(`formato inesperado: ${currentVersion}`)
+    console.log(`📱 Versão WhatsApp Web: ${versao.join('.')}`)
+    return versao
+  } catch (err) {
+    const { version } = await fetchLatestBaileysVersion()
+    console.warn(`⚠️ Lista de versões indisponível (${err.message}); usando fallback do Baileys: ${version.join('.')}`)
+    return version
+  }
+}
+
 async function limparSessao() {
-  await rm('/data/auth_info', { recursive: true, force: true })
-  console.log('🧹 Sessão apagada.')
+  await rm(AUTH_DIR, { recursive: true, force: true })
+  console.log(`🧹 Sessão apagada (${AUTH_DIR}).`)
 }
 
 // ============================================================
@@ -330,8 +367,8 @@ async function iniciarBot() {
   console.log('🚀 Iniciando bot WhatsApp...')
 
   try {
-    const { state, saveCreds } = await useMultiFileAuthState('/data/auth_info')
-    const { version } = await fetchLatestBaileysVersion()
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
+    const version = await obterVersaoWhatsApp()
 
     sock = makeWASocket({
       version,
@@ -715,7 +752,7 @@ app.get('/reset-sessao', async (req, res) => {
     motivoDesconexao = 'Reset manual de sessão para troca de celular'
     try { if (sock) await sock.logout() } catch (e) { console.log('Logout ignorado:', e.message) }
     sock = null
-    await rm('./auth_info_baileys', { recursive: true, force: true })
+    await rm(AUTH_DIR, { recursive: true, force: true })
     setTimeout(() => { iniciarBot() }, 2000)
     res.json({ sucesso: true, mensagem: 'Sessão apagada. Aguarde alguns segundos e gere um novo QR.' })
   } catch (err) {
